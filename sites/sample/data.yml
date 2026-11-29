@@ -5,8 +5,8 @@
 meta:
   slug: sample
   site_url: https://miumiumiu4.github.io/recruit-factory/sample/
-  form_url: https://example.com/form/        # 面接申込フォーム（GAS受付など）
-  line_url: ""                               # LINE応募（あれば）
+  form_url: https://example.com/form/        # 面接申込フォーム（GAS受付など）。空・example.com のままだとページを作らない（見本 sample: true だけは警告で通す）
+  line_url: ""                               # LINE応募（あれば）。空なら LINE のボタンも [[LINE:…]] の文も出ない
   ga4_id: ""
   clarity_id: ""
   noindex: true                              # サンプルなので検索に出さない
@@ -102,7 +102,7 @@ training:
   insurance: 当社加入の賠償責任保険
 
 steps:
-  - {title: 応募, text: フォームかLINEから。「話だけ聞きたい」でも大丈夫です。}
+  - {title: 応募, text: "フォーム[[LINE:かLINE]]から。「話だけ聞きたい」でも大丈夫です。"}   # [[LINE:…]] は line_url があるときだけ出る
   - {title: Zoom面談, text: 報酬・費用・案件の波を率直にお話しします。}
   - {title: 業務委託契約, text: 報酬額・支払期日・研修の条件を書面で確認して契約します。}
   - {title: オンライン研修, text: 今の仕事を続けながら進められます。}

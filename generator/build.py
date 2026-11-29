@@ -21,6 +21,7 @@ import re
 import shutil
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 import yaml
 
@@ -99,9 +100,62 @@ def cta(c, area="", pos="", label="面談を申し込む（無料・応募＝契
     return f'<div class="cta-row">{h}</div>'
 
 
-def section(no, title, body, lead=""):
+SEC_MARK = "\x00SEC:{}\x00"   # 章番号を入れる場所（number_sections で 01, 02… に置き換える）
+SEC_REF = "\x00REF:{}\x00"    # ほかの章の番号を本文から指す場所
+
+
+def section(no, title, body, lead="", key=None):
+    """no は章の名前（番号は付けない）。key を付けた章は、出てくる順に 01, 02… と自動で番号が振られる"""
     lead_html = f"<p class=\"lead\">{lead}</p>" if lead else ""
-    return f'<section><div class="sec-head"><span class="no">{E(no)}</span><h2>{title}</h2>{lead_html}</div>{body}</section>'
+    mark = SEC_MARK.format(key) if key else ""
+    return f'<section><div class="sec-head"><span class="no">{mark}{E(no)}</span><h2>{title}</h2>{lead_html}</div>{body}</section>'
+
+
+def number_sections(h):
+    """章番号を出てくる順に振り直す。途中の章を出さなくても番号が飛ばない。本文の「〇〇章を見て」も同じ番号にそろえる"""
+    nums = {}
+
+    def put(mo):
+        nums[mo.group(1)] = f"{len(nums) + 1:02d}"
+        return nums[mo.group(1)] + " "
+    h = re.sub(r"\x00SEC:([a-z_]+)\x00", put, h)
+    h = re.sub(r"\x00REF:([a-z_]+)\x00", lambda mo: nums[mo.group(1)] + " " if mo.group(1) in nums else "", h)
+    assert "\x00" not in h, "章番号の置き換え漏れ"
+    return h
+
+
+LINE_ONLY = re.compile(r"\[\[LINE:(.*?)\]\]", re.S)
+
+
+def apply_line_only(v, has_line):
+    """data.yml の文の中の [[LINE:…]] は、line_url があるときだけ中身を出す（ないときは消す）"""
+    if isinstance(v, str):
+        return LINE_ONLY.sub(lambda mo: mo.group(1) if has_line else "", v)
+    if isinstance(v, list):
+        return [apply_line_only(x, has_line) for x in v]
+    if isinstance(v, dict):
+        return {k: apply_line_only(x, has_line) for k, x in v.items()}
+    return v
+
+
+PLACEHOLDER_HOSTS = ("example.com", "example.net", "example.org", "example.jp", "localhost")
+
+
+def check_form_url(m, rep):
+    """応募フォームの住所が空・見本のまま（example.com など）なら、ページを作らずに止める"""
+    url = str(m.get("form_url") or "").strip()
+    if not url:
+        return  # 空は「必須項目がありません」で止まる
+    u = urlparse(url)
+    host = (u.hostname or "").lower()
+    placeholder = any(host == h or host.endswith("." + h) for h in PLACEHOLDER_HOSTS)
+    if u.scheme != "https" or not host:
+        rep.err(f"meta.form_url（{url}）が https で始まる住所になっていません。本物の応募フォームの住所を入れてください")
+    elif placeholder:
+        if m.get("sample"):
+            rep.warn(f"meta.form_url が見本の住所（{host}）のままです。見本ページ（meta.sample: true）なので作りますが、本物の会社では止まります")
+        else:
+            rep.err(f"meta.form_url が見本の住所（{host}）のままです。本物の応募フォームの住所を入れるまで、ページは作りません")
 
 
 def table(rows):
@@ -118,6 +172,8 @@ def build_site(sdir: Path):
     slug = sdir.name
     rep = Report(slug)
     c = yaml.safe_load((sdir / "data.yml").read_text(encoding="utf-8"))
+    has_line = bool(str((c.get("meta") or {}).get("line_url") or "").strip())
+    c = apply_line_only(c, has_line)
     m = c.get("meta", {})
     m.setdefault("slug", slug)
     if m["slug"] != slug:
@@ -127,6 +183,7 @@ def build_site(sdir: Path):
               "status.owner_approved_on", "pay.unit_price.min", "pay.unit_price.max", "pay.unit_price.checked",
               "costs.items", "recruit.areas", "company.entity"]:
         need(c, p, rep)
+    check_form_url(m, rep)
     if rep.errors:
         return rep, None
     ttl = int(m.get("review_cycle_days", 60))
@@ -236,17 +293,17 @@ def build_site(sdir: Path):
     if len(curve) == 12:
         bars = "".join(f'<i style="height:{int(v)}%" title="{i+1}月"></i>' for i, v in enumerate(curve))
         wave = f'<div class="band"><h3>1年の依頼の波（イメージ）</h3><div class="wave" aria-hidden="true">{bars}</div><div class="wave-labels"><span>1月</span><span>4月</span><span>7月</span><span>10月</span><span>12月</span></div><p>繁忙期は{E(w["busy"])}、落ち着くのは{E(w["slow"])}です。{E(w.get("demand_note", ""))}</p></div>'
-    parts.append(section("01 仕事の中身", "どんな仕事？", f'<div class="card"><p>{E(w["description"])}</p></div>{wave}'))
+    parts.append(section("仕事の中身", "どんな仕事？", f'<div class="card"><p>{E(w["description"])}</p></div>{wave}', key="work"))
 
     # ---- 02 応募資格
-    parts.append(section("02 応募資格", "必要なのは、普通免許と「やってみたい」気持ち", '<div class="card"><ul class="check">'
+    parts.append(section("応募資格", "必要なのは、普通免許と「やってみたい」気持ち", '<div class="card"><ul class="check">'
                          '<li><b>普通自動車免許（AT限定可）</b></li><li><b>未経験OK</b>。年齢・学歴・職歴は問いません</li>'
-                         '<li>副業から始めることもできます</li></ul><p class="note">車両や道具については「08 契約と費用」にまとめています。</p></div>'))
+                         '<li>副業から始めることもできます</li></ul><p class="note">車両や道具については「' + SEC_REF.format("contract") + '契約と費用」にまとめています。</p></div>', key="qualify"))
 
     # ---- 03 背景
     stat_html = "".join(f'<li><b>{E(s["label"])}：{E(s["value"])}</b>{source_tag(s.get("scope"), s.get("source"), s.get("checked"))}</li>' for s in stats)
-    parts.append(section("03 募集の背景", "なぜ今、募集しているのか",
-                         f'<div class="card"><p>{E(rc["reason"])}</p>{f"<ul class=check>{stat_html}</ul>" if stat_html else ""}</div>'))
+    parts.append(section("募集の背景", "なぜ今、募集しているのか",
+                         f'<div class="card"><p>{E(rc["reason"])}</p>{f"<ul class=check>{stat_html}</ul>" if stat_html else ""}</div>', key="reason"))
 
     # ---- 04 報酬
     if price_ok:
@@ -265,19 +322,19 @@ def build_site(sdir: Path):
 {sim_html}{ex_html}'''
     else:
         pay_body = f'<div class="card"><p>報酬は「1件あたり単価×完了件数」の完全歩合です。最新の単価は面談でご案内します。支払いは{E(c["pay"]["payment_terms"])}です。</p></div>'
-    parts.append(section("04 報酬", "いくら稼げる？ 計算式ごと見せます", pay_body + cta(c, pos="pay", label="単価と案件の波を面談で聞く")))
+    parts.append(section("報酬", "いくら稼げる？ 計算式ごと見せます", pay_body + cta(c, pos="pay", label="単価と案件の波を面談で聞く"), key="pay"))
 
     # ---- 05 エリア
     area_html = "".join(f'<div class="area"><h3>{E(a["pref"])}</h3><div class="pref">{"".join(f"<span>{E(x)}</span>" for x in a.get("cities", []))}</div></div>' for a in rc["areas"])
     lp_links = []
-    parts.append(section("05 活動エリア", "仕事場は、あなたの地元です", f'<div class="card">{area_html}<p class="note">{E(rc.get("radius_note", ""))}担当範囲は面談で相談して決めます。</p>__LOCAL_LINKS__</div>'))
+    parts.append(section("活動エリア", "仕事場は、あなたの地元です", f'<div class="card">{area_html}<p class="note">{E(rc.get("radius_note", ""))}担当範囲は面談で相談して決めます。</p>__LOCAL_LINKS__</div>', key="area"))
 
     # ---- 06 1日
     flows = ""
     for f in c.get("day_flow", []):
         lis = "".join(f'<li><span class="time">{E(s["time"])}</span><span class="tdot"></span><div><h4>{E(s["title"])}</h4><p>{E(s["text"])}</p></div></li>' for s in f["steps"])
         flows += f'<h3>{E(f["title"])}</h3><ol class="tl">{lis}</ol>'
-    parts.append(section("06 1日の流れ", "1日はどう動く？", f'<div class="card">{flows}<p class="note">出社はなく、自宅から現場へ直接向かいます。稼働する日と件数は自分で決めます。</p></div>'))
+    parts.append(section("1日の流れ", "1日はどう動く？", f'<div class="card">{flows}<p class="note">出社はなく、自宅から現場へ直接向かいます。稼働する日と件数は自分で決めます。</p></div>', key="day"))
 
     # ---- 07 契約と費用
     cost_rows = "".join(
@@ -285,44 +342,44 @@ def build_site(sdir: Path):
         for i in items)
     payback_html = f'<p class="payback">必須の費用は最大でも約{man(tmax)}。最低単価で計算しても<b>約{payback}件分</b>の報酬でまかなえる計算です。</p>' if (payback and price_ok) else ""
     unsuit = "／".join(E(x) for x in c.get("unsuitable", []))
-    parts.append(section("07 契約と費用", "契約は「業務委託」。始める費用も全部出します",
+    parts.append(section("契約と費用", "契約は「業務委託」。始める費用も全部出します",
                          f'''<div class="card">{table([("契約の形", "業務委託契約（個人事業主として案件ごとに受託）。雇用契約ではありません"), ("稼働日", "自分で決めます。決まった件数の義務はありません"), ("契約期間", E(c["work"].get("contract_period", "面談でご案内します"))), ("契約の終了", E(c["work"].get("termination", "面談でご案内します"))), ("条件の書面", "報酬額・支払期日などは契約前に書面（メール可）でお渡しします")])}</div>
 <div class="card"><h3>始めるときにかかる費用（まとめ）</h3><table>{cost_rows}<tr class="total"><th>必須の合計</th><td><b>{yen(tmin)}〜{yen(tmax)}</b></td></tr></table>{payback_html}
 <p class="note">{E(c["costs"].get("no_purchase_obligation", ""))}</p>{"" if any(bm.get(k) for k in ["lease_offered","vendor_referral"]) else '<p class="note">当社は道具や車両の販売・リース・業者の紹介をしていません。</p>'}</div>
-{f'<div class="honest"><b>正直にお伝えすると、こんな方には向いていません：</b>{unsuit}</div>' if unsuit else ""}'''))
+{f'<div class="honest"><b>正直にお伝えすると、こんな方には向いていません：</b>{unsuit}</div>' if unsuit else ""}''', key="contract"))
 
     # ---- 08 流れ
     steps = "".join(f'<div class="step"><span class="s-no">STEP {i+1}</span><h3>{E(s["title"])}</h3><p>{E(s["text"])}</p></div>' for i, s in enumerate(c.get("steps", [])))
-    parts.append(section("08 応募から独り立ちまで", "応募したら、何が起きる？", f'<div class="steps">{steps}</div>'))
+    parts.append(section("応募から独り立ちまで", "応募したら、何が起きる？", f'<div class="steps">{steps}</div>', key="steps"))
 
     # ---- 09 研修
     t = c.get("training", {})
-    parts.append(section("09 研修", "未経験でも、独り立ちまで伴走します", '<div class="card"><ul class="check">'
+    parts.append(section("研修", "未経験でも、独り立ちまで伴走します", '<div class="card"><ul class="check">'
                          f'<li><b>オンライン研修（{E(t["online"]["period"])}）</b>：{E(t["online"]["detail"])}</li>'
                          f'<li><b>同行研修（{E(t["ojt"]["period"])}）</b>：{E(t["ojt"]["detail"])}</li>'
                          f'<li><b>独り立ち後</b>：{E(t.get("support", ""))}</li>'
                          f'<li><b>費用</b>：{E(t.get("fee", ""))}</li>'
-                         f'<li><b>時期</b>：研修は業務委託契約を結んだ後に行います。研修中の事故は{E(t.get("insurance", "面談でご案内する保険"))}で備えます</li></ul></div>' + cta(c, pos="training")))
+                         f'<li><b>時期</b>：研修は業務委託契約を結んだ後に行います。研修中の事故は{E(t.get("insurance", "面談でご案内する保険"))}で備えます</li></ul></div>' + cta(c, pos="training"), key="training"))
 
     # ---- 10 将来
     if c.get("future"):
-        parts.append(section("10 その先", "自分の店を持つ道もあります", f'<div class="card"><p>{E(c["future"])}</p><p class="note">{E(c.get("independence_fee", "独立の費用は面談でご案内します。"))}</p></div>'))
+        parts.append(section("その先", "自分の店を持つ道もあります", f'<div class="card"><p>{E(c["future"])}</p><p class="note">{E(c.get("independence_fee", "独立の費用は面談でご案内します。"))}</p></div>', key="future"))
 
     # ---- 11 FAQ
     faq = c.get("faq", [])
-    parts.append(section("11 よくある質問", "応募前によくある疑問", "".join(f'<details><summary><span class="q">Q</span>{E(f["q"])}</summary><div class="a"><p>{E(f["a"])}</p></div></details>' for f in faq)))
+    parts.append(section("よくある質問", "応募前によくある疑問", "".join(f'<details><summary><span class="q">Q</span>{E(f["q"])}</summary><div class="a"><p>{E(f["a"])}</p></div></details>' for f in faq), key="faq"))
 
     # ---- 12 声
     if voices:
         vh = "".join(f'<article class="voice"><span class="area">{E(v["label"])}</span><h3>{E(v.get("title", ""))}</h3><p>{E(v["text"])}</p><span class="src">（{E(v["source"])}の職人の声・本人同意済み）</span></article>' for v in voices)
-        parts.append(section("12 働く人の声", "実際に働く人の声", f'<div class="voices">{vh}</div>'))
+        parts.append(section("働く人の声", "実際に働く人の声", f'<div class="voices">{vh}</div>', key="voices"))
 
     # ---- 13 代表
     o = c.get("owner", {})
     vals = "".join(f'<li><b>{E(v["title"])}</b>：{E(v["text"])}</li>' for v in c.get("values", []))
     img = f'<img src="{E(m["owner_image"])}" alt="代表 {E(o.get("name", ""))}" width="400" height="320" loading="lazy">' if m.get("owner_image") else ""
-    parts.append(section("13 代表あいさつ", "一緒に働く人へ", f'''<div class="card owner">{img}<div class="tx"><p class="name"><span class="role">{E(co["brand"])} {E(o.get("role", "代表"))}</span><b>{E(o.get("name", co["representative"]))}</b></p>
-{"".join(f"<p>{E(x)}</p>" for x in o.get("message", []))}{f'<h3>大切にしていること</h3><ul class="check">{vals}</ul>' if vals else ""}</div></div>'''))
+    parts.append(section("代表あいさつ", "一緒に働く人へ", f'''<div class="card owner">{img}<div class="tx"><p class="name"><span class="role">{E(co["brand"])} {E(o.get("role", "代表"))}</span><b>{E(o.get("name", co["representative"]))}</b></p>
+{"".join(f"<p>{E(x)}</p>" for x in o.get("message", []))}{f'<h3>大切にしていること</h3><ul class="check">{vals}</ul>' if vals else ""}</div></div>''', key="owner"))
 
     # ---- 申込
     booking = c["meta"].get("booking_url")
@@ -351,7 +408,7 @@ def build_site(sdir: Path):
         else:
             locals_ok.append(lp)
     links = "".join(f'<a href="area/{E(lp["slug"])}/">{E(lp["city"])}の募集ページ →</a>' for lp in locals_ok)
-    body_main = "\n".join(parts).replace("__LOCAL_LINKS__", f'<div class="city-links">{links}</div>' if links else "")
+    body_main = number_sections("\n".join(parts).replace("__LOCAL_LINKS__", f'<div class="city-links">{links}</div>' if links else ""))
 
     title = f'{c["job"]["title"]}の募集｜{co["brand"]}'
     desc = f'{co["brand"]}が業務委託のエアコンクリーニング職人を募集。未経験から、研修費無料。報酬は1件単価×件数の完全歩合で、始める費用・案件の波まで公開しています。'
@@ -370,7 +427,10 @@ def build_site(sdir: Path):
         pages[f'area/{lp["slug"]}/'] = page(c, f'{lp["city"]}の{c["job"]["title"]}の募集｜{co["brand"]}', desc, m["site_url"] + f'area/{lp["slug"]}/', lh + foot, noindex, stopped, None)
 
     for rel, h in pages.items():
+        h = number_sections(h)
         lint(h, rel or "トップ", rep)
+        if not has_line and "LINE" in visible_text(h):
+            rep.err(f"[{rel or 'トップ'}] meta.line_url が空なのに「LINE」の文が残っています。LINE があるときだけ出す文は [[LINE:…]] で囲んでください")
         p = out / rel / "index.html"
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(h, encoding="utf-8")
@@ -406,10 +466,14 @@ def jobposting(c, body, ttl):
     }
 
 
-def lint(h, where, rep):
+def visible_text(h):
     text = re.sub(r"<(script|style)[\s\S]*?</\1>", " ", h)
     text = re.sub(r"<[^>]+>", " ", text)
-    text = html.unescape(text)
+    return html.unescape(text)
+
+
+def lint(h, where, rep):
+    text = visible_text(h)
     for a in TERMS.get("allow", []):
         text = text.replace(a, "")
     for word, alt in (TERMS.get("error") or {}).items():
